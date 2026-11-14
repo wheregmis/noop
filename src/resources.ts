@@ -1,6 +1,6 @@
 // Resource governor: telemetry, adaptive parallelism, per-agent CPU budgets, automatic disk cleanup.
 // Everything here is deterministic code — agents never decide to delete things on their own.
-import { existsSync, lstatSync, readdirSync, rmSync, statSync, statfsSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync, rmSync, statSync, statfsSync } from "node:fs";
 import { availableParallelism, freemem, homedir, loadavg, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 import { $ } from "bun";
@@ -83,6 +83,57 @@ const repoActivity = (repo: string) =>
   Math.min(...[".git/index", ".git/HEAD", "Cargo.toml", "package.json"].map((f) => join(repo, f)).filter(existsSync).map(ageDays), 9999);
 
 type Step = { name: string; run: () => Promise<number> };
+
+/** Scratch entries under `root` untouched for `staleDays` that hold nothing of their own: loose files and plain
+ *  folders (logs, screenshots, PR bodies; the reports live in the hub), and clean checkouts whose commits are all
+ *  on a remote. A checkout with local changes, unpushed commits or a stash, and a clone other worktrees hang off,
+ *  stay. shortcut: a plain folder's age is its own mtime, not its files'; walk it if agents start reusing folders. */
+export async function staleScratchEntries(root: string, staleDays: number): Promise<string[]> {
+  if (!existsSync(root)) return [];
+  const out: string[] = [];
+  const git = async (dir: string, ...a: string[]) => (await $`git -C ${dir} ${a}`.quiet().nothrow()).stdout.toString().trim();
+  for (const name of readdirSync(root)) {
+    const dir = join(root, name);
+    try { if (ageDays(dir) <= staleDays) continue; } catch { continue; }
+    const bare = existsSync(join(dir, "HEAD")) && existsSync(join(dir, "objects"));
+    if (!bare && !existsSync(join(dir, ".git"))) { out.push(dir); continue; }
+    const g = bare ? realpathSync(dir) : await git(dir, "rev-parse", "--path-format=absolute", "--git-dir");
+    if (!g || [join(g, "index"), join(g, "HEAD"), join(g, "logs/HEAD")].filter(existsSync).some((f) => ageDays(f) <= staleDays)) continue;
+    const real = realpathSync(dir); // git answers with the resolved path
+    const own = g === real || g.startsWith(real + "/"); // a clone: its branches and stash go with it; a linked worktree's stay in its repo
+    if (own) await git(dir, "worktree", "prune"); // forget worktrees already removed, or their clone never frees up
+    if (own && existsSync(join(g, "worktrees")) && readdirSync(join(g, "worktrees")).length) continue;
+    if (!bare && await git(dir, "status", "--porcelain")) continue;
+    if (await git(dir, "rev-list", "-n1", ...(own ? ["--branches"] : []), "HEAD", "--not", "--remotes")) continue;
+    if (own && await git(dir, "stash", "list")) continue;
+    out.push(dir);
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ agent scratch checkouts
+/** Where the runner prompt sends agents for checkouts and worktrees (see codexWritableDirs). */
+const SCRATCH = () => [join(homedir(), ".agent-hub", "work"), join(homedir(), ".noop", "work")];
+
+/** Git-ignored directories (target/, node_modules/, toolchains) inside the scratch checkouts under `root` that git
+ *  has not touched for `idleDays`. Only rebuildable output: sources, untracked files and ignored files such as .env stay,
+ *  and removing the checkouts themselves is left to the worktree-cleanup routine, which knows what has landed. */
+export async function staleScratchOutput(root: string, idleDays: number): Promise<string[]> {
+  if (!existsSync(root)) return [];
+  const out: string[] = [];
+  for (const name of readdirSync(root)) {
+    const dir = join(root, name);
+    if (!existsSync(join(dir, ".git"))) continue; // .git is a file in a linked worktree
+    const g = (await $`git -C ${dir} rev-parse --path-format=absolute --git-dir`.quiet().nothrow()).stdout.toString().trim();
+    if (!g) continue;
+    // same activity signal as worktree-cleanup.sh: the worktree's own index, HEAD and reflog
+    const idle = Math.min(...[dir, join(g, "index"), join(g, "HEAD"), join(g, "logs/HEAD")].filter(existsSync).map(ageDays));
+    if (idle <= idleDays) continue;
+    const r = await $`git -C ${dir} ls-files --others --ignored --exclude-standard --directory -z`.quiet().nothrow();
+    for (const p of r.stdout.toString().split("\0")) if (p.endsWith("/")) out.push(join(dir, p));
+  }
+  return out;
+}
 
 // ------------------------------------------------------------------ macOS / Xcode build products
 const XCODE_DD = () => join(homedir(), "Library/Developer/Xcode/DerivedData");
@@ -167,6 +218,14 @@ function cleanupSteps(cfg: Cfg, busyRepos: Set<string>): Step[] {
     { name: `target/ of repos idle > ${staleDays}d`, run: async () => {
       let n = 0;
       for (const r of repos()) if (existsSync(join(r, "target")) && repoActivity(r) > staleDays) n += await rm(join(r, "target"));
+      return n; } },
+    { name: "build output of scratch checkouts idle > 1d", run: async () => {
+      let n = 0;
+      for (const root of SCRATCH()) for (const d of await staleScratchOutput(root, 1)) n += await rm(d);
+      return n; } },
+    { name: `scratch leftovers idle > ${staleDays}d`, run: async () => {
+      let n = 0;
+      for (const root of SCRATCH()) for (const d of await staleScratchEntries(root, staleDays)) n += await rm(d);
       return n; } },
     { name: "temp files > 3d", run: async () => {
       let n = 0;

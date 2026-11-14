@@ -258,6 +258,7 @@ export function chooseCli(meta: Record<string, string>, cfg: Cfg): string | null
 
 // ------------------------------------------------------------------ fleet presence (heartbeats)
 export type HostBeat = { host: string; caps: string[]; seen: string; busy: number; version: string; stats?: any;
+  /** CLIs with a usable account right now (logged in, not cooling down): what this host can actually take. */ clis?: string[];
   /** The noop code this host runs: its commit and that commit's page. */ rev?: string; rev_url?: string;
   /** How this host is doing with the owner's latest "update every machine". */ update?: UpdateState;
   /** Per running task: when its agent last showed a sign of life and what it was doing. */ activity?: Record<string, Activity> };
@@ -308,11 +309,11 @@ export function runningRev(): { rev?: string; rev_url?: string } {
 /** The owner's "update every machine" (fleet/update.json, synced): each host updates once per request. */
 export const UPDATE_REQUEST = () => P("fleet", "update.json");
 
-export function heartbeat(cfg: Cfg, busy: number, stats?: unknown) {
+export function heartbeat(cfg: Cfg, busy: number, stats?: unknown, clis?: string[]) {
   const host = hostName(cfg);
   const f = P("fleet", "hosts", `${host}.json`);
   mkdirSync(dirname(f), { recursive: true });
-  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), seen: now(), busy, version: "1", stats, ...runningRev(), update: updateState(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined } satisfies HostBeat, null, 2));
+  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), seen: now(), busy, clis, version: "1", stats, ...runningRev(), update: updateState(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined } satisfies HostBeat, null, 2));
 }
 
 export function onlineHosts(cfg: Cfg): HostBeat[] {
@@ -352,13 +353,26 @@ function yieldHeavy(meta: Record<string, string>, cfg: Cfg, myLoad: number, heav
     && h.stats.loadRatio + 0.2 < myLoad && h.busy === 0);
 }
 
-export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true): string | null {
+/** A host already running work leaves a freshly planned task to a less busy online host that can run it, for at
+ *  most idle_yield_minutes. Without this the primary, which plans the inbox and so sees every task a tick before
+ *  anyone else, takes them all while the other machines sit idle. Urgent and high priority work is never held. */
+export function yieldToIdle(meta: Record<string, string>, cfg: Cfg, busy: number, hosts = onlineHosts(cfg), me = hostName(cfg)): boolean {
+  if (!busy || meta.priority === "urgent" || meta.priority === "high") return false;
+  const waitMs = (cfg.fleet?.idle_yield_minutes ?? 3) * 60_000;
+  if (Date.now() - Date.parse(meta.planned || meta.created) > waitMs) return false; // nobody took it: run it here
+  const clis = allowedClis(meta, cfg);
+  // `clis` in a heartbeat = the CLIs with a usable account there; hosts on older code only list them in caps
+  return hosts.some((h) => h.host !== me && h.busy < busy && matches(meta, h.caps)
+    && clis.some((c) => h.clis ? h.clis.includes(c) : h.caps.includes(`cli:${c}`)));
+}
+
+export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true, busy = 0): string | null {
   const caps = hostCaps(cfg);
   const rank: Record<string, number> = { urgent: 0, high: 1, normal: 2, low: 3 };
   const cands = list(P("tasks", "inbox"), /^T-.*\.md$/)
     .map((p) => ({ p, m: readDoc(p).meta }))
     // the planner decides where a task runs first; unplanned tasks wait for it (at most plan_wait_minutes)
-    .filter(({ m }) => (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk))
+    .filter(({ m }) => (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk) && !yieldToIdle(m, cfg, busy))
     .sort((a, b) => (rank[a.m.priority] ?? 2) - (rank[b.m.priority] ?? 2) || a.p.localeCompare(b.p));
   return cands[0]?.p ?? null;
 }

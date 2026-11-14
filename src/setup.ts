@@ -121,6 +121,9 @@ export async function selfUpdate(opts: { busy?: number; force?: boolean; deploy?
     await g("reset", "--hard", "-q", "@{u}");
   }
   else await g("merge", "--ff-only", "-q", "@{u}");
+  // the merge can fail quietly (an untracked file in the way): reporting that as an update restarted the daemon
+  // on the same code, again at every check
+  if ((await g("rev-parse", "HEAD")).stdout.toString().trim() !== up) return false;
   const deps = await $`bun install --frozen-lockfile`.cwd(CODE).quiet().nothrow();
   // A sleeping Mac can exhaust test timeouts during maintenance wakes. Keep it awake only for validation
   // (-s also prevents system sleep on AC); caffeinate releases its assertions and preserves the test exit code.

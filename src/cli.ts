@@ -615,7 +615,7 @@ export async function tick(cfg: Cfg, background = false) {
   await locked(async () => {
     await _pull();
     try { writeRules(); } catch (e) { console.error(`rules.md: ${e}`); }
-    heartbeat(cfg, running, sample(cfg));
+    heartbeat(cfg, running, sample(cfg), ["claude", "codex"].filter((c) => Bun.which(c) && pickAccount(cfg, [c])));
     if (primary) {
       runRoutines(cfg, host, primary);
       reapStale(cfg, host);
@@ -651,7 +651,7 @@ export async function tick(cfg: Cfg, background = false) {
     if (running >= max) break;
     if (!pickAccount(cfg, ["claude", "codex"].filter((c) => Bun.which(c)))) break;
     if ((await githubStarved(cfg)).starved && list(P("tasks", "inbox"), /^T-.*\.md$/).every((p) => GH_HEAVY.has(readDoc(p).meta.agent))) break;
-    const t = pickTask(cfg, s.loadRatio, canRunHeavy(s, cfg, running));
+    const t = pickTask(cfg, s.loadRatio, canRunHeavy(s, cfg, running), running);
     if (!t) break;
     const active = await claim(t, host);
     if (!active) { if (tried.has(t)) break; tried.add(t); continue; } // e.g. offline: don't spin on the same task

@@ -236,6 +236,23 @@ test("pickTask: a task no machine here can run (needs another OS) never holds ba
   expect(picked).toContain("T-9002");
 });
 
+test("yieldToIdle: a busy host leaves a fresh task to a less busy host that can run it, briefly", async () => {
+  const { yieldToIdle } = await import("../src/core");
+  const cfg = {} as any;
+  const fresh = new Date().toISOString();
+  const task = (o = {}) => ({ id: "T-1", agent: "lead", priority: "normal", planned: fresh, created: fresh, ...o });
+  const linux = (o = {}) => [{ host: "linux", caps: ["os:linux", "cli:codex"], seen: fresh, busy: 0, version: "1", ...o }];
+  const y = (m: Record<string, string>, busy: number, hosts: any[]) => yieldToIdle(m, cfg, busy, hosts, "mac");
+  expect(y(task(), 2, linux())).toBe(true);
+  expect(y(task(), 0, linux())).toBe(false); // idle here: just run it
+  expect(y(task(), 1, linux({ busy: 1 }))).toBe(false); // the other host is no less busy
+  expect(y(task({ priority: "urgent" }), 2, linux())).toBe(false);
+  expect(y(task({ requires: "os:macos" }), 2, linux())).toBe(false);
+  expect(y(task({ cli: "claude" }), 2, linux())).toBe(false); // it has no Claude
+  expect(y(task(), 2, linux({ clis: [] }))).toBe(false); // installed, but no usable account
+  expect(y(task({ planned: new Date(Date.now() - 4 * 60_000).toISOString() }), 2, linux())).toBe(false); // waited long enough
+});
+
 test("fleetCanMeet: the planner cannot add a requirement no single machine meets together with the task's own", async () => {
   const { fleetCanMeet, P } = await import("../src/core");
   const { mkdirSync, rmSync, writeFileSync } = await import("node:fs");

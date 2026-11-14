@@ -23,6 +23,7 @@ test("quota walls are still recognised, including reset hints that carry a time"
     "429 Too Many Requests",
     "Your credit balance is too low to access the API",
     "The server is overloaded",
+    "ERROR: Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
   ]) expect(classify(msg)).toBe("quota");
 });
 
